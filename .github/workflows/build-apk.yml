@@ -19,7 +19,9 @@ jobs:
         run: flutter --version
       - name: Regenerate Android scaffolding (gradle wrapper)
         run: |
+          rm -rf android test
           flutter create --project-name my_money_ai_poc --platforms=android .
+          rm -rf test
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts || sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle || true
           grep -R "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml && exit 1 || echo "main manifest: no INTERNET"
       - name: Pub get
