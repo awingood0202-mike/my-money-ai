@@ -17,6 +17,11 @@ jobs:
           channel: stable
       - name: Flutter version (record)
         run: flutter --version
+      - name: Regenerate Android scaffolding (gradle wrapper)
+        run: |
+          flutter create --project-name my_money_ai_poc --platforms=android .
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts || sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle || true
+          grep -R "INTERNET" android/app/src/main/AndroidManifest.xml && exit 1 || echo "main manifest: no INTERNET"
       - name: Pub get
         run: flutter pub get
       - name: Drift codegen (build_runner)
