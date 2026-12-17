@@ -1,8 +1,11 @@
-name: Build PoC APK
+name: Build PoC APK v2 (sqlite3mc 2.8.0)
 on:
   workflow_dispatch:
   push:
     branches: [main]
+concurrency:
+  group: poc-build
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,23 +20,70 @@ jobs:
           channel: stable
       - name: Flutter version (record)
         run: flutter --version
+      - name: Download SQLite3MultipleCiphers 2.8.0 amalgamation (official, sha256 pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p native/sqlite3mc
+          curl -fL --retry 3 -o /tmp/sqlite3mc-2.8.0.zip https://github.com/utelle/SQLite3MultipleCiphers/releases/download/v2.8.0/sqlite3mc-2.8.0-sqlite-3.54.1-amalgamation.zip
+          echo "426d5f6c1800f6da21bb2f6b8c1ec8f7cd219b48bc4d54319859e5c345444c0f  /tmp/sqlite3mc-2.8.0.zip" | sha256sum -c -
+          unzip -o /tmp/sqlite3mc-2.8.0.zip -d native/sqlite3mc
+          ls -lh native/sqlite3mc
+          sha256sum native/sqlite3mc/sqlite3mc_amalgamation.c native/sqlite3mc/sqlite3mc_amalgamation.h
+          grep -m1 'SQLITE3MC_VERSION_STRING' native/sqlite3mc/sqlite3mc_amalgamation.h
+          grep -q 'SQLite3 Multiple Ciphers 2.8.0' native/sqlite3mc/sqlite3mc_amalgamation.h
+          test -f native/sqlite3mc/sqlite3mc_amalgamation.c
+          echo "amalgamation 2.8.0 ready"
       - name: Regenerate Android scaffolding (gradle wrapper)
         run: |
+          set -euo pipefail
           rm -rf android test
           flutter create --project-name my_money_ai_poc --platforms=android .
           rm -rf test
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts || sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle || true
-          grep -R "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml && exit 1 || echo "main manifest: no INTERNET"
+          if grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then echo "ERROR: main manifest has INTERNET"; exit 1; fi
+          echo "main manifest: no INTERNET"
+          grep -q "執行全部 PoC 測試" lib/main.dart || { echo "ERROR: lib/main.dart was overwritten by flutter create"; exit 1; }
+          grep -q "source: source" pubspec.yaml || { echo "ERROR: pubspec hooks source missing"; exit 1; }
+          test -f native/sqlite3mc/sqlite3mc_amalgamation.c
+          echo "source files intact after flutter create"
       - name: Pub get
-        run: flutter pub get
+        run: |
+          set -euo pipefail
+          flutter pub get
+          echo "--- resolved versions (pubspec.lock) ---"
+          grep -A5 -E '^  (drift|drift_dev|sqlite3|crypto):' pubspec.lock || true
+          flutter pub deps --style=compact | grep -E 'drift|sqlite3|crypto' || true
       - name: Drift codegen (build_runner)
         run: dart run build_runner build --delete-conflicting-outputs
-      - name: Analyze
-        run: flutter analyze || true
-      - name: Build debug APK
+      - name: Analyze (must pass)
+        run: flutter analyze
+      - name: Build release APK (split per ABI)
         run: flutter build apk --release --split-per-abi
+      - name: Verify APK (manifest INTERNET + sqlite3mc 2.8.0 in native lib)
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          ls -lh "$APK"
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/.*\.so' || true
+          echo "--- release merged manifests ---"
+          find android/app/build -path '*release*' -name 'AndroidManifest.xml' -print || true
+          if find android/app/build -path '*release*' -name 'AndroidManifest.xml' -exec grep -l 'android.permission.INTERNET' {} + | grep -q .; then
+            echo "ERROR: release merged manifest has INTERNET"; exit 1
+          fi
+          echo "release merged manifest: no INTERNET"
+          mkdir -p /tmp/apklibs
+          unzip -o -q "$APK" 'lib/arm64-v8a/*.so' -d /tmp/apklibs
+          ls -lh /tmp/apklibs/lib/arm64-v8a/
+          FOUND=0
+          for so in /tmp/apklibs/lib/arm64-v8a/*.so; do
+            echo "strings check: $so"
+            if strings "$so" | grep -m1 'SQLite3 Multiple Ciphers 2.8.0'; then FOUND=1; fi
+            strings "$so" | grep -m2 -E 'sqlite3mc_version|chacha20' || true
+          done
+          if [ "$FOUND" != "1" ]; then echo "ERROR: sqlite3mc 2.8.0 string not found in APK native libs"; exit 1; fi
+          echo "APK native lib contains SQLite3 Multiple Ciphers 2.8.0"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: my-money-ai-poc-arm64-apk
+          name: my-money-ai-poc-v2-arm64-apk
           path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
