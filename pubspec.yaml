@@ -1,7 +1,7 @@
 name: my_money_ai_poc
 description: "好好理財 My Money AI — sqlite3mc chacha20 PoC (not production)"
 publish_to: "none"
-version: 0.2.0+2
+version: 0.2.1+3
 
 environment:
   sdk: ^3.10.0
