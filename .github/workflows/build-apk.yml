@@ -1,4 +1,4 @@
-name: Build PoC APK v2 (sqlite3mc 2.8.0)
+name: Build PoC APK v3 (sqlite3mc 2.8.0)
 on:
   workflow_dispatch:
   push:
@@ -47,6 +47,8 @@ jobs:
           grep -q "source: source" pubspec.yaml || { echo "ERROR: pubspec hooks source missing"; exit 1; }
           test -f native/sqlite3mc/sqlite3mc_amalgamation.c
           echo "source files intact after flutter create"
+          python3 tool/patch_main_activity.py
+          grep -R "poc/permissions" android/app/src/main/kotlin || { echo "ERROR: MainActivity patch failed"; exit 1; }
       - name: Pub get
         run: |
           set -euo pipefail
@@ -86,5 +88,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: my-money-ai-poc-v2-arm64-apk
+          name: my-money-ai-poc-v3-arm64-apk
           path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
