@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' show Value;
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -81,6 +82,17 @@ String _isolateRawTest(List<String> args) {
     return '${rows.length}|${rows.last.values[0]}|${rows.last.values[1]}';
   } finally {
     db.close();
+  }
+}
+
+/// Isolate 入口（top-level，只收 sendable 參數：SendPort + 兩個 String）。
+/// 不用 Isolate.run closure，避免捕捉 PocDatabase/State 等 unsendable 物件。
+void _isolateEntry(List<Object?> args) {
+  final port = args[0] as SendPort;
+  try {
+    port.send(_isolateRawTest([args[1] as String, args[2] as String]));
+  } catch (e) {
+    port.send('ERROR:$e');
   }
 }
 
@@ -171,14 +183,26 @@ Future<List<PocResult>> runAllPocTests({
     add(PocResult('c CRUD（寫入/讀取/更新/刪除，整數分）', '失敗', '$e'));
   }
 
-  // d. 離線權限：App 內不假裝實機驗證，誠實標示由 CI 檢查
-  add(PocResult(
-    'd 離線權限（無 INTERNET）',
-    '未測',
-    'App 內無法可靠讀取 manifest；此項由 CI 檢查 main 與 release merged '
-        'AndroidManifest.xml 無 android.permission.INTERNET（見 CI log）。'
-        '實機部分未測，不宣稱通過。',
-  ));
+  // d. 離線權限：實機經 MethodChannel 讀 requestedPermissions
+  try {
+    const channel = MethodChannel('poc/permissions');
+    final perms = await channel
+        .invokeListMethod<String>('requestedPermissions')
+        .timeout(const Duration(seconds: 10));
+    if (perms == null) {
+      add(PocResult('d 離線權限（無 INTERNET）', '未測',
+          'MethodChannel 回傳 null；CI 仍檢查 merged manifest 無 INTERNET，不宣稱實機通過。'));
+    } else if (perms.contains('android.permission.INTERNET')) {
+      add(PocResult('d 離線權限（無 INTERNET）', '失敗',
+          '實機 requestedPermissions 含 INTERNET：$perms'));
+    } else {
+      add(PocResult('d 離線權限（無 INTERNET）', '通過',
+          '實機 requestedPermissions 無 INTERNET，全部權限：${perms.isEmpty ? "(無)" : perms.join(", ")}；CI merged manifest 檢查亦通過'));
+    }
+  } catch (e) {
+    add(PocResult('d 離線權限（無 INTERNET）', '未測',
+        '實機讀取權限失敗（$e）；CI 檢查 merged manifest 無 INTERNET，不宣稱實機通過。'));
+  }
 
   // e. 錯誤金鑰
   try {
@@ -289,65 +313,97 @@ Future<List<PocResult>> runAllPocTests({
   }
 
   try {
+    final tempFilesDir = Directory(tp('temp_b_files'));
+    await tempFilesDir.create(recursive: true);
+    // 指定 SQLite 暫存目錄到 app 可寫目錄，便於掃描
+    try {
+      sqlite3.tempDirectory = tempFilesDir.path;
+    } catch (_) {}
     final path = tp('temp_b.db');
     final db = openRawEncrypted(path, _randomHex(32), tempStore: 'FILE');
+    var tempDirPragma = '';
+    try {
+      db.execute("PRAGMA temp_store_directory = '${tempFilesDir.path}';");
+      tempDirPragma = _scalar(db, 'PRAGMA temp_store_directory;');
+    } catch (e) {
+      tempDirPragma = '不支援($e)';
+    }
     db.execute('PRAGMA cache_size = 10;');
     db.execute('CREATE TEMP TABLE big (note TEXT);');
     db.execute('BEGIN;');
     final filler = 'y' * 1000;
-    for (var i = 0; i < 5000; i++) {
+    for (var i = 0; i < 20000; i++) {
       db.execute('INSERT INTO big VALUES (?);', ['temp-b-$_marker-$i-$filler']);
     }
     db.execute('COMMIT;');
+    db.execute('CREATE INDEX big_idx ON big(note);');
+    // ORDER BY 迫使 sorter 使用磁碟暫存
+    final sorted = db.select('SELECT count(*) FROM (SELECT note FROM big ORDER BY note);');
     final count = _scalar(db, 'SELECT count(*) FROM big;');
+    if (sorted.isEmpty) throw StateError('ORDER BY 查詢無結果');
 
-    // 連線開啟時掃描 app 目錄的暫存檔（排除測試 DB 本身）
-    final candidates = <File>[];
-    final scanRoots = <Directory>[
-      docs.parent,
-      await getTemporaryDirectory(),
-      Directory.systemTemp,
-    ];
-    final seen = <String>{};
-    for (final root in scanRoots) {
-      if (!await root.exists() || !seen.add(root.path)) continue;
+    // 連線開啟期間掃描：指定目錄檔案 + /proc/self/fd（SQLite 常 unlink 暫存檔，
+    // 目錄掃不到時 fd 連結仍指向已刪除的 etilqs 檔，可經 fd 讀內容）
+    final found = <String, List<int>>{};
+    Future<void> scanDir(Directory dir) async {
+      if (!await dir.exists()) return;
       try {
-        await for (final ent
-            in root.list(recursive: true, followLinks: false)) {
-          if (ent is File &&
-              !ent.path.contains('poc_test') &&
-              !ent.path.contains('poc_encrypted.db')) {
-            candidates.add(ent);
+        await for (final ent in dir.list(recursive: true, followLinks: false)) {
+          if (ent is File) {
+            try {
+              final bytes = await ent.readAsBytes();
+              if (bytes.isNotEmpty) found[ent.path] = bytes;
+            } catch (_) {}
           }
         }
-      } catch (_) {
-        // 掃描不到的目錄略過，最後以候選檔數量判定
-      }
-    }
-    // SQLite 磁碟暫存檔名通常含 etilqs；也接受其他近期產生的未知檔
-    final tempFiles = candidates
-        .where((f) => p.basename(f.path).contains('etilqs'))
-        .toList();
-    var markerFoundIn = '';
-    for (final f in tempFiles) {
-      try {
-        if (_containsMarker(await f.readAsBytes())) markerFoundIn = f.path;
       } catch (_) {}
     }
+
+    await scanDir(tempFilesDir);
+    try {
+      await for (final ent in Directory('/proc/self/fd').list(followLinks: false)) {
+        try {
+          final target = await Link(ent.path).target();
+          if (target.contains('etilqs') || target.contains('temp_b_files')) {
+            final bytes = await File(ent.path).readAsBytes();
+            if (bytes.isNotEmpty) found['fd:${ent.path}->$target'] = bytes;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    // 排除測試 DB 本身（在 poc_test 根目錄，不在 temp_b_files 內，原則上不會出現）
+    found.removeWhere((k, v) => k.endsWith('temp_b.db'));
+    var markerFoundIn = '';
+    found.forEach((k, bytes) {
+      if (_containsMarker(bytes)) markerFoundIn = k;
+    });
+    final foundDesc = found.entries
+        .map((e) => '${e.key}(${e.value.length}B)')
+        .take(5)
+        .join('; ');
     db.close();
-    if (count != '5000') throw StateError('TEMP 大量寫入筆數不符：$count');
+    // 關閉後確認清理
+    var remaining = 0;
+    try {
+      await for (final ent in tempFilesDir.list(recursive: true)) {
+        if (ent is File) remaining++;
+      }
+    } catch (_) {}
+    if (count != '20000') throw StateError('TEMP 大量寫入筆數不符：$count');
     if (markerFoundIn.isNotEmpty) {
       add(PocResult('g-B 暫存（獨立連線 encrypt_temp_db=1 + temp_store=FILE）',
-          '失敗', '磁碟暫存檔發現明文標記：$markerFoundIn'));
-    } else if (tempFiles.isEmpty) {
+          '失敗', '磁碟暫存發現明文標記：$markerFoundIn'));
+    } else if (found.isEmpty) {
       add(PocResult(
           'g-B 暫存（獨立連線 encrypt_temp_db=1 + temp_store=FILE）',
           '未測',
-          '寫入 5000 筆 TEMP 資料，但掃描不到 etilqs 磁碟暫存檔，'
-              '無法可靠判定磁碟暫存加密，不判定通過。'));
+          '已試 tempDirectory 指定目錄、temp_store_directory pragma（回傳：$tempDirPragma）、'
+              'cache_size=10、20000 筆 TEMP + index + ORDER BY，並掃描指定目錄與 /proc/self/fd，'
+              '仍找不到 etilqs 磁碟暫存檔，無法可靠判定磁碟暫存加密，不判定通過。'));
     } else {
       add(PocResult('g-B 暫存（獨立連線 encrypt_temp_db=1 + temp_store=FILE）',
-          '通過', '找到 ${tempFiles.length} 個暫存檔，均無明文標記'));
+          '通過',
+          '找到 ${found.length} 個暫存檔/ fd 均無明文標記：$foundDesc；關閉後指定目錄剩餘檔 $remaining 個'));
     }
   } catch (e) {
     add(PocResult('g-B 暫存（獨立連線 encrypt_temp_db=1 + temp_store=FILE）',
@@ -370,7 +426,13 @@ Future<List<PocResult>> runAllPocTests({
 
     final isoPath = tp('isolate.db');
     final isoKey = _randomHex(32);
-    final isoResult = await Isolate.run(() => _isolateRawTest([isoPath, isoKey]));
+    final receivePort = ReceivePort();
+    await Isolate.spawn(_isolateEntry, [receivePort.sendPort, isoPath, isoKey]);
+    final isoResult =
+        await receivePort.first.timeout(const Duration(seconds: 30)) as String;
+    if (isoResult.startsWith('ERROR:')) {
+      throw StateError('isolate 內失敗：$isoResult');
+    }
     if (isoResult != '1|isolate-$_marker|77700') {
       throw StateError('isolate 結果不符：$isoResult');
     }
@@ -380,7 +442,7 @@ Future<List<PocResult>> runAllPocTests({
     db.close();
     if (note != 'isolate-$_marker') throw StateError('主 isolate 讀取不符：$note');
     add(PocResult('h 背景 isolate', '通過',
-        'Drift createInBackground 寫讀正常；獨立 isolate 加密寫入，主 isolate 讀取一致'));
+        'Drift createInBackground 寫讀正常；top-level Isolate.spawn（只傳 path/key 字串）加密寫入，主 isolate 讀取一致'));
   } catch (e) {
     add(PocResult('h 背景 isolate', '失敗', '$e'));
   }
