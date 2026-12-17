@@ -77,7 +77,7 @@ class _PocHomeState extends State<PocHome> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('好好理財 PoC v2 — sqlite3mc 2.8.0')),
+        appBar: AppBar(title: const Text('好好理財 PoC v3 — sqlite3mc 2.8.0')),
         body: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(
