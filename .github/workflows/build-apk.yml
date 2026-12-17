@@ -59,7 +59,7 @@ jobs:
       - name: Analyze (must pass)
         run: flutter analyze
       - name: Build release APK (split per ABI)
-        run: flutter build apk --release --split-per-abi
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64
       - name: Verify APK (manifest INTERNET + sqlite3mc 2.8.0 in native lib)
         run: |
           set -euo pipefail
@@ -67,8 +67,8 @@ jobs:
           ls -lh "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/.*\.so' || true
           echo "--- release merged manifests ---"
-          find android/app/build -path '*release*' -name 'AndroidManifest.xml' -print || true
-          if find android/app/build -path '*release*' -name 'AndroidManifest.xml' -exec grep -l 'android.permission.INTERNET' {} + | grep -q .; then
+          find build -path '*release*' -name 'AndroidManifest.xml' -print || true
+          if find build -path '*release*' -name 'AndroidManifest.xml' -exec grep -l 'android.permission.INTERNET' {} + | grep -q .; then
             echo "ERROR: release merged manifest has INTERNET"; exit 1
           fi
           echo "release merged manifest: no INTERNET"
