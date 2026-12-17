@@ -1,17 +1,18 @@
 name: my_money_ai_poc
 description: "好好理財 My Money AI — sqlite3mc chacha20 PoC (not production)"
 publish_to: "none"
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
-  sdk: ">=3.4.0 <4.0.0"
+  sdk: ^3.10.0
   flutter: ">=3.22.0"
 
 dependencies:
   flutter:
     sdk: flutter
-  drift: ^2.32.0
-  sqlite3: ^3.0.0
+  drift: ^2.36.0
+  sqlite3: ^3.9.3
+  crypto: ^3.0.8
   path_provider: ^2.1.0
   path: ^1.9.0
   flutter_secure_storage: ^9.2.0
@@ -19,14 +20,23 @@ dependencies:
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  drift_dev: ^2.32.0
+  drift_dev: ^2.36.0
   build_runner: ^2.4.0
 
 flutter:
   uses-material-design: true
 
-# Drift 官方加密路徑：sqlite3 build hooks 打包 SQLite3MultipleCiphers
+# sqlite3 套件最新穩定版 3.9.3 預編譯的 sqlite3mc 仍為 2.7.x，
+# 低於要求的 2.8.0（含安全修正）。因此改用 source 模式：
+# 由 sqlite3 build hook 以 NDK 從官方 SQLite3MultipleCiphers 2.8.0
+# amalgamation 原始碼編譯。amalgamation 不提交進 repo，
+# 由 CI workflow 下載官方 zip、驗證 SHA-256 後解壓到 native/sqlite3mc/。
+# 若該路徑不存在，hook 會明確失敗，不會 fallback 到舊版預編譯或明文。
 hooks:
   user_defines:
     sqlite3:
-      source: sqlite3mc
+      source: source
+      path: native/sqlite3mc/sqlite3mc_amalgamation.c
+      defines:
+        defines:
+          - SQLITE_THREADSAFE=1
