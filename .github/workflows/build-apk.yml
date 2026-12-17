@@ -39,6 +39,7 @@ jobs:
           rm -rf android test
           flutter create --project-name my_money_ai_poc --platforms=android .
           rm -rf test
+          printf 'analyzer:\n  language:\n    strict-casts: true\n' > analysis_options.yaml
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts || sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle || true
           if grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then echo "ERROR: main manifest has INTERNET"; exit 1; fi
           echo "main manifest: no INTERNET"
@@ -51,7 +52,7 @@ jobs:
           set -euo pipefail
           flutter pub get
           echo "--- resolved versions (pubspec.lock) ---"
-          grep -A5 -E '^  (drift|drift_dev|sqlite3|crypto):' pubspec.lock || true
+          grep -A8 -E '^  (drift|drift_dev|sqlite3|crypto):' pubspec.lock || true
           flutter pub deps --style=compact | grep -E 'drift|sqlite3|crypto' || true
       - name: Drift codegen (build_runner)
         run: dart run build_runner build --delete-conflicting-outputs
